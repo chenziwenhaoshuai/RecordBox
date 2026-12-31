@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>录音盒 · 本地管理</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:640px;padding:28px 18px 60px;background:#101314;color:#f3f3e9;font:16px/1.6 system-ui,sans-serif}header,nav,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}header{padding-bottom:22px}header b{font-size:20px;letter-spacing:.5px}header i{display:inline-block;width:9px;height:20px;background:#bef664;border-radius:10px;margin-right:7px;vertical-align:-3px;box-shadow:5px 0 #101314,9px 0 #bef664;transform:rotate(20deg)}small,p{color:#adb4b5;font-size:14px}h1{font-size:30px;margin:18px 0}h2{font-size:18px;margin:0}button,a,input,select{font:inherit;border:0;border-radius:14px;padding:11px 15px}button,a{cursor:pointer;background:#bef664;color:#101314;font-size:15px;font-weight:650;text-decoration:none}button:disabled{opacity:.5}nav{background:#24282a;padding:5px;border-radius:18px;gap:3px}nav button{flex:1;background:none;color:#bcc1c2}nav .active{background:#f3f3e9;color:#101314}article,fieldset{margin:14px 0;padding:20px;border:none;border-radius:24px;background:#202426}input,select{display:block;width:100%;background:#323638;color:white;margin:7px 0 18px}audio{width:100%;height:44px;margin:18px 0 10px}a,.quiet{background:#353b3b;color:#e8ebea}summary{cursor:pointer;padding:8px 0;color:#bef664}section{white-space:pre-wrap;overflow-wrap:anywhere}section b{display:block;color:#bef664;font-size:13px;margin:18px 0 3px}#notice{color:#bef664}dialog{color:inherit;background:#222727;max-width:min(90vw,440px);border:0;border-radius:24px;padding:24px}dialog::backdrop{background:#000a}#empty{text-align:center;padding:30px}button:active{transform:scale(.97)}.time{font-variant-numeric:tabular-nums}footer{font-size:12px;color:#9a9e9e;margin-top:30px}
+canvas{width:100%;border-radius:14px;margin:16px 0}.danger{background:#40292b;color:#ff9992}.row{flex-wrap:wrap}article>button{margin-top:12px}
+</style>
+<header><b><i></i> 录音盒</b><small id="online">正在连接</small></header>
+<nav><button class="active">录音</button><button>视频</button><button>设备</button></nav>
+<p id="notice" role="status"></p>
+<main><div class="row"><h1 id="heading">我的录音</h1><button class="quiet" id="refresh">刷新</button></div><div id="files"></div></main>
+<div id="settings" hidden>
+<h1>设备设置</h1>
+<fieldset><label>自动熄屏<select id="timeout"><option value="15">15 秒</option><option value="30">30 秒</option><option value="60">1 分钟</option><option value="120">2 分钟</option><option value="300">5 分钟</option><option value="0">常亮</option></select></label><p>等待时间过半渐暗，熄屏后单击唤醒，录音和录像继续进行。</p></fieldset>
+<fieldset><label>录音分卷（分钟）<input id="segment" type="number" value="10" min="1" max="120" step="1" required></label><p>默认每 10 分钟保存一个文件，麦克风持续录音。可设 1–120 分钟。每个文件独立识别，说话人编号不跨文件关联。</p><button id="save">保存分卷设置</button></fieldset>
+<fieldset><h2>联网与天气</h2><p>默认依次尝试已保存的主、备用网络。也可临时指定 2.4 GHz 网络，重启后恢复默认。</p>
+<label>无线网络名称<input id="ssid" maxlength="32" autocomplete="off"></label><label>网络密码<input type="password" id="password" maxlength="63" autocomplete="off"></label>
+<label>天气城市<select id="city"></select></label><button id="sync">网络校时并更新天气</button><p>使用北京时间，按 IP 定位或手动选城市，轮播七天天气。热点空闲两分钟自动关闭。</p></fieldset>
+<article><h2>功能键</h2><p>单击录音，双击保存。三击开始或结束录像。长按约 2 秒后松手切换管理页。按满 10 秒关机，松手后再长按约 3 秒开机。</p></article></div>
+<dialog id="confirmJob"><h2 id="jobTitle"></h2><p id="jobText"></p><div class="row"><button class="quiet" id="cancel">取消</button><button id="submit">确认提交</button></div></dialog>
+<footer>RecordBox · 本地连接</footer>
+<script>
+const el=id=>document.getElementById(id), tabs=[...document.querySelectorAll('nav button')];
+let entries=[],current=location.pathname==='/setup'?2:0,configured=false,selected=0;
+const notify=text=>el('notice').textContent=text;
+const time=seconds=>[Math.floor(seconds/60),Math.floor(seconds%60)].map(n=>String(n).padStart(2,'0')).join(':');
+const make=(tag,text)=>{const node=document.createElement(tag);node.textContent=text;return node};
+for(const name of 'IP自动定位 北京 上海 广州 深圳 杭州 成都 南京 合肥 武汉 重庆 西安 苏州'.split(' '))el('city').add(new Option(name));
+async function api(path,data){
+ const response=await fetch('/'+path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});
+ if(!response.ok)throw Error('请求失败，请检查设备连接和设置');
+ return response.json();
+}
+function openJob(id){
+ if(!configured&&!el('ssid').value){show(2);notify('请先填写可上网的无线网络');return}
+ selected=id;
+ el('jobTitle').textContent=id?'转写并总结录音 '+id:'同步时间与天气';
+ el('jobText').textContent=(id?'本次将所选录音整份上传至百炼临时存储进行识别，按说话人区分并生成中文总结，可能产生费用。':'')+'热点会关闭，任务结束后长按 2 秒重新开启。';
+ el('confirmJob').showModal();
+}
+el('cancel').onclick=()=>el('confirmJob').close();
+el('submit').onclick=async()=>{
+ el('confirmJob').close();notify('正在提交…');
+ try{await api('job',{id:selected,ssid:el('ssid').value,password:el('password').value,city:el('city').selectedIndex});configured=true;el('password').value='';el('ssid').value='';notify('请查看设备进度，结束后长按 2 秒重新开启热点。')}
+ catch(error){notify(error.message)}
+};
+el('sync').onclick=()=>openJob(0);
+el('timeout').onchange=async()=>{try{const result=await api('settings',{timeout:Number(el('timeout').value)});notify(result.sd?'熄屏设置已保存':'未插卡，仅本次生效')}catch(error){notify(error.message)}};
+el('save').onclick=async()=>{
+ if(!el('segment').reportValidity())return;
+ try{const data=await api('settings',{segment:Number(el('segment').value)});el('segment').value=data.segment;notify('每 '+data.segment+' 分钟保存一卷'+(data.sd?'，已保存':'，仅本次有效'))}catch(error){notify(error.message)}
+};
+let stopPreview=()=>{};
+function preview(card,link){
+ const canvas=make('canvas',''),play=make('button','播放视频'),hint=make('p','有声预览 · 下载请用系统浏览器打开 192.168.4.1');
+ canvas.width=320;canvas.height=240;canvas.hidden=true;
+ card.append(canvas,play,hint);
+ play.onclick=async()=>{
+  const playing=play.dataset.active;
+  stopPreview();if(playing)return;
+  const controller=new AbortController();let sound;
+  const stop=()=>{controller.abort();sound?.close();play.textContent='播放视频';delete play.dataset.active;stopPreview=()=>{}};
+  stopPreview=stop;play.dataset.active='yes';play.textContent='停止';
+  try{
+   sound=new (window.AudioContext||window.webkitAudioContext)();await sound.resume();
+   const response=await fetch(link.href,{signal:controller.signal});if(!response.ok)throw Error();
+   const reader=response.body.getReader();let pending=new Uint8Array();
+   async function take(size){
+    const data=new Uint8Array(size);let filled=0;
+    while(filled<size){
+     if(!pending.length){const piece=await reader.read();if(piece.done)throw Error();pending=piece.value}
+     const count=Math.min(size-filled,pending.length);data.set(pending.subarray(0,count),filled);pending=pending.subarray(count);filled+=count;
+    }
+    return data;
+   }
+   const header=new DataView((await take(324)).buffer);
+   if(header.getUint32(320)!==0x6d6f7669)throw Error();
+   let left=header.getUint32(316,true)-4,next=0;
+   while(left>0&&!controller.signal.aborted){
+    const head=new DataView((await take(8)).buffer),size=head.getUint32(4,true),length=size+(size&1);
+    if(length>1048576||length+8>left)throw Error();left-=length+8;
+    const data=(await take(length)).subarray(0,size);
+    if(head.getUint32(0)===0x30306463){
+     const frame=await createImageBitmap(new Blob([data],{type:'image/jpeg'}));
+     if(!controller.signal.aborted){canvas.hidden=false;canvas.getContext('2d').drawImage(frame,0,0)}frame.close();
+    }else if(head.getUint32(0)===0x30317762){
+     const samples=new Int16Array(data.buffer),clip=sound.createBuffer(1,samples.length,16000),channel=clip.getChannelData(0);
+     samples.forEach((sample,index)=>channel[index]=sample/32768);
+     const source=sound.createBufferSource();source.buffer=clip;source.connect(sound.destination);
+     next=Math.max(next,sound.currentTime);source.start(next);next+=clip.duration;
+     const delay=next-sound.currentTime-(left?0.12:0);if(delay>0)await new Promise(resolve=>setTimeout(resolve,delay*1000));
+    }
+   }
+  }catch{if(!controller.signal.aborted)hint.textContent='预览失败，请用系统浏览器下载 AVI 原文件。'}
+  finally{if(stopPreview===stop)stop()}
+ };
+}
+function show(index){
+ stopPreview();
+ current=index;tabs.forEach((button,idx)=>button.classList.toggle('active',idx===index));
+ document.querySelector('main').hidden=index===2;el('settings').hidden=index!==2;
+ el('heading').textContent=index?'我的视频':'我的录音';
+ const files=el('files');files.replaceChildren();
+ if(index===2)return;
+ for(const item of entries.filter(item=>Boolean(item.video)===Boolean(index))){
+  const card=make('article',''),title=make('div','');title.className='row';
+  const number=String(item.id).padStart(4,'0');
+  const stamp=item.name?.slice(9,38),dated=!index&&item.name?.length===42;
+  const date=value=>value.slice(0,4)+'-'+value.slice(4,6)+'-'+value.slice(6,8);
+  const clock=value=>value.slice(8,10)+':'+value.slice(10,12)+':'+value.slice(12,14);
+  let heading=(index?'视频 ':'录音 ')+number;
+  if(dated){
+   const [from,to]=stamp.split('-');
+   card.append(make('small',date(from)+' · 北京时间'));
+   heading=clock(from)+' — '+(date(from)===date(to)?'':date(to)+' ')+clock(to);
+  }else if(!index)card.append(make('small','无时间记录'));
+  title.append(make('h2',heading),make('small',(index?'':time(item.bytes/32000)+' · ')+(item.bytes/1048576).toFixed(2)+' MB'));card.append(title);
+  const link=make('a',index?'下载视频':'下载');link.href=(index?'/video/':'/export/audio/')+item.id;link.download=item.name;
+  link.onclick=()=>stopPreview();
+  const remove=make('button','删除');remove.className='danger';remove.onclick=async()=>{
+   if(!confirm('永久删除 '+link.download+(index?'':' 及其转写和总结')+'？此操作无法撤销。'))return;
+   stopPreview();try{await api('delete',{id:item.id,video:Boolean(index),bytes:item.bytes});await refresh()}catch(error){notify(error.message)}
+  };
+  if(index){preview(card,link);const row=make('div','');row.className='row';row.append(link,remove);card.append(row)}else{
+   const player=document.createElement('audio');player.controls=true;player.preload='none';player.src='/audio/'+item.id;card.append(player);
+   const row=make('div','');row.className='row';const start=make('button','分角色转写与总结');start.onclick=()=>openJob(item.id);row.append(link,start,remove);card.append(row);
+   const details=make('details',''),content=make('section','');details.append(make('summary','查看转写与总结'),content);card.append(details);
+   details.ontoggle=async()=>{if(!details.open)return;content.textContent='正在读取…';try{const result=await api('result/'+item.id);content.textContent=result.summary||'暂无总结';for(const turn of result.turns)content.append(make('b',time(turn.ms/1000)+'  '+(turn.speaker?'说话人 '+turn.speaker:'未区分')),document.createTextNode(turn.text))}catch{content.textContent='暂无结果，请完成转写后重新连接。'}};
+  }
+  files.append(card);
+ }
+ if(!files.childElementCount)files.append(make('p',index?'还没有视频，回到主页面三击录像。':'还没有录音，回到主页面单击录音。'));
+}
+tabs.forEach((button,index)=>button.onclick=()=>show(index));
+async function refresh(){try{
+ const data=await api('settings',{epoch:Math.floor(Date.now()/1000)});el('online').textContent=data.sd?'已连接 · 存储卡正常':'未插入存储卡';el('timeout').value=data.timeout;el('segment').value=data.segment;configured=!!data.wifi;el('city').selectedIndex=data.city;notify(data.message);
+ entries=(await api('list')).sort((left,right)=>right.id-left.id);show(current);
+}catch{el('online').textContent='连接已断开';notify('请连接 RecordBox 热点后刷新。')}}
+el('refresh').onclick=refresh;refresh();
+</script></html>

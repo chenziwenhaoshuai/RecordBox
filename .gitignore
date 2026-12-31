@@ -1,0 +1,14 @@
+build*/
+tmp/
+.env*
+*.wav
+*.WAV
+*.AVI
+*.avi
+*.JSN
+*.bin
+*.log
+*.img
+*.pem
+*.key
+*.local.h

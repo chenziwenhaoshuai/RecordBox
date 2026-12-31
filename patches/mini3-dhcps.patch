@@ -1,0 +1,28 @@
+diff --git a/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/apps/dhcps/dhcps.c b/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/apps/dhcps/dhcps.c
+index bb9d4df7..5fe0a80f 100644
+--- a/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/apps/dhcps/dhcps.c
++++ b/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/apps/dhcps/dhcps.c
+@@ -932,6 +932,11 @@ void dhcps_set_addr_pool(int addr_pool_set, ip_addr_t * addr_pool_start, ip_addr
+   * Note, for now,we assume the server latch ip 192.168.1.1 and support dynamic
+   *       or fixed IP allocation.
+   */
++void dhcps_set_dns_server(const ip_addr_t *address)
++{
++    ip_addr_copy(dhcps_dns_address, *address);
++}
++
+ void dhcps_init(struct netif * pnetif)
+ {
+     uint8_t *ip;
+diff --git a/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/include/lwip/apps/dhcps.h b/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/include/lwip/apps/dhcps.h
+index 0fe76298..29a3e4c6 100644
+--- a/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/include/lwip/apps/dhcps.h
++++ b/arcs-sdk/soc/arcs/hal/chip/arcs/lwip/lwip-2.2.0/src/include/lwip/apps/dhcps.h
+@@ -145,6 +145,7 @@ struct address_pool{
+ /* expose API */
+ void dhcps_set_addr_pool(int addr_pool_set, ip_addr_t * addr_pool_start, ip_addr_t *addr_pool_end);
+ void dhcps_init(struct netif * pnetif);
++void dhcps_set_dns_server(const ip_addr_t *address);
+ void dhcps_start(struct netif * pnetif);
+ void dhcps_stop(void);
+ void dhcps_deinit(void);
