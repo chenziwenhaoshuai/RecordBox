@@ -7,6 +7,9 @@
 #include "ui.h"
 #include "video.h"
 #include "sysheap.h"
+#include "lisa_adc.h"
+#include "lisa_gpio.h"
+#include "pinmux.h"
 
 extern const lv_font_t lv_font_notosans_cs_medium_14;
 extern lv_font_t lv_font_rubik_bold_64_ascii;
@@ -20,7 +23,8 @@ extern lv_font_t lv_font_rubik_bold_64_ascii;
 
 static lv_obj_t *face, *panel, *date_label, *state, *hour, *minute, *seconds;
 static lv_obj_t *weather, *detail, *bars[BARS], *qr, *info, *password;
-static lv_obj_t *badge, *progress_bar;
+static lv_obj_t *badge, *progress_bar, *battery_text, *battery_fill;
+static lisa_device_t *battery_adc, *usb_detect;
 static lv_obj_t *viewfinder, *video_time, *view, *shutdown_label;
 static lv_img_dsc_t frame = {.header.cf=LV_IMG_CF_TRUE_COLOR, .header.w=160, .header.h=120, .data_size=38400};
 static int page = -1;
@@ -51,6 +55,58 @@ static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, unsigned color,
     return obj;
 }
 
+static int battery_percent(void)
+{
+    static const uint16_t curves[][11] = {
+        {3010, 3424, 3544, 3671, 3717, 3740, 3764, 3813, 3845, 3869, 4000},
+        {3257, 3667, 3737, 3820, 3903, 3952, 3979, 4001, 4023, 4060, 4100}
+    };
+    static uint16_t samples[5];
+    static unsigned count, cursor;
+    static int last_usb = -1;
+    uint16_t raw;
+    if (!battery_adc || !usb_detect || lisa_adc_read(battery_adc, 3, &raw) != LISA_DEVICE_OK) return -1;
+    int usb = lisa_gpio_read_pin(usb_detect, USB_DET_PIN);
+    unsigned millivolts = LISA_ADC_RAW_TO_MV(raw, 3600, LISA_ADC_RESOLUTION_10BIT) * 5u / 2u;
+    if (usb < 0 || millivolts < 2000 || millivolts > 4500) return -1;
+    if (usb != last_usb) {
+        last_usb = usb;
+        count = cursor = 0;
+    }
+    samples[cursor] = millivolts;
+    cursor = (cursor + 1) % 5;
+    if (count < 5) count++;
+    unsigned sum = 0;
+    for (unsigned index = 0; index < count; index++) sum += samples[index];
+    unsigned voltage = sum / count;
+    const uint16_t *curve = curves[usb == LISA_GPIO_HIGH];
+    if (voltage <= curve[0]) return 0;
+    for (unsigned step = 1; step <= 10; step++) {
+        if (voltage <= curve[step]) {
+            unsigned lower = curve[step-1];
+            return (step-1)*10 + (voltage-lower)*10 / (curve[step]-lower);
+        }
+    }
+    return 100;
+}
+
+static void battery_update(uint32_t now)
+{
+    static uint32_t sampled;
+    static int previous = -2;
+    if (previous != -2 && now - sampled < 3000) return;
+    sampled = now;
+    int percent = battery_percent();
+    if (percent == previous) return;
+    previous = percent;
+    unsigned color = percent < 0 ? GREY : percent <= 15 ? RED : percent <= 30 ? 0xffc45c : MINT;
+    lv_obj_set_style_text_color(battery_text, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_color(battery_fill, lv_color_hex(color), 0);
+    if (percent < 0) lv_label_set_text(battery_text, "--%");
+    else lv_label_set_text_fmt(battery_text, "%d%%", percent);
+    lv_obj_set_width(battery_fill, percent > 0 ? (percent * 20 + 99) / 100 : 0);
+}
+
 static void slide(void *obj, int32_t value)
 {
     lv_obj_set_y(obj, value);
@@ -77,7 +133,17 @@ void ui_init(void)
     lv_obj_set_style_bg_color(screen, lv_color_hex(INK), 0);
     face = block(screen, 0, 0, 240, 240, 0, INK);
     date_label = label(face, &lv_font_notosans_cs_medium_14, WHITE, LV_ALIGN_TOP_LEFT, 14, 14, "");
-    state = label(face, &lv_font_notosans_cs_medium_14, MINT, LV_ALIGN_TOP_RIGHT, -14, 15, "");
+    state = label(face, &lv_font_notosans_cs_medium_14, MINT, LV_ALIGN_TOP_LEFT, 14, 14, "");
+    battery_adc = lisa_device_get("adc0");
+    usb_detect = lisa_device_get(USB_DET_DEVICE_NAME);
+    lisa_adc_channel_config_t config = {.reference = LISA_ADC_REF_VDD_3V6, .resolution = LISA_ADC_RESOLUTION_10BIT};
+    if (!battery_adc || !lisa_device_ready(battery_adc) || lisa_adc_channel_setup(battery_adc, 3, &config) != LISA_DEVICE_OK) battery_adc = NULL;
+    if (!usb_detect || !lisa_device_ready(usb_detect) || lisa_gpio_configure(usb_detect, USB_DET_PIN, LISA_GPIO_CONFIG_INPUT_PULLDOWN) != LISA_DEVICE_OK) usb_detect = NULL;
+    battery_text = label(face, &lv_font_notosans_cs_medium_14, MINT, LV_ALIGN_TOP_RIGHT, -47, 14, "--%");
+    block(face, 199, 18, 24, 13, 3, GREY);
+    block(face, 200, 19, 22, 11, 2, INK);
+    block(face, 224, 22, 2, 5, 1, GREY);
+    battery_fill = block(face, 201, 20, 0, 9, 1, MINT);
     hour = label(face, &lv_font_rubik_bold_64_ascii, WHITE, LV_ALIGN_TOP_MID, -55, 48, "--");
     minute = label(face, &lv_font_rubik_bold_64_ascii, MINT, LV_ALIGN_TOP_MID, 55, 48, "--");
     block(face, 116, 70, 8, 8, 4, WHITE);
@@ -186,6 +252,7 @@ void ui_update(void)
         }
         return;
     }
+    battery_update(now);
     lv_obj_add_flag(progress_bar, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(badge, LV_OBJ_FLAG_HIDDEN);
     if (!clock) {
@@ -206,13 +273,17 @@ void ui_update(void)
         lv_obj_set_x(seconds, 14 + parts.tm_sec * 212 / 59);
     }
     if (recording) {
+        lv_obj_add_flag(date_label, LV_OBJ_FLAG_HIDDEN);
         unsigned elapsed = (now - g_rb.rec_start_ms) / 1000;
         lv_label_set_text_fmt(state, "录音 %02u:%02u", elapsed / 60, elapsed % 60);
         lv_label_set_text(weather, "");
         lv_label_set_text(detail, "双击结束并保存");
     } else {
-        lv_label_set_text(state, rb_get_transient(line, sizeof(line)) ? line :
-                          !g_rb.sd_ok ? "未插卡" : g_rb.audio_ok ? "待机" : "麦克风异常");
+        const char *notice = rb_get_transient(line, sizeof(line)) ? line :
+                             !g_rb.sd_ok ? "未插卡" : !g_rb.audio_ok ? "麦克风异常" : NULL;
+        if (notice) lv_obj_add_flag(date_label, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_clear_flag(date_label, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(state, notice ? notice : "");
         forecast_t forecast;
         unsigned today = clock / 86400;
         if (portal_busy()) {

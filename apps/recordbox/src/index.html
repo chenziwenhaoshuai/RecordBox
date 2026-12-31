@@ -14,9 +14,12 @@ canvas{width:100%;border-radius:14px;margin:16px 0}.danger{background:#40292b;co
 <h1>设备设置</h1>
 <fieldset><label>自动熄屏<select id="timeout"><option value="15">15 秒</option><option value="30">30 秒</option><option value="60">1 分钟</option><option value="120">2 分钟</option><option value="300">5 分钟</option><option value="0">常亮</option></select></label><p>等待时间过半渐暗，熄屏后单击唤醒，录音和录像继续进行。</p></fieldset>
 <fieldset><label>录音分卷（分钟）<input id="segment" type="number" value="10" min="1" max="120" step="1" required></label><p>默认每 10 分钟保存一个文件，麦克风持续录音。可设 1–120 分钟。每个文件独立识别，说话人编号不跨文件关联。</p><button id="save">保存分卷设置</button></fieldset>
-<fieldset><h2>联网与天气</h2><p>默认依次尝试已保存的主、备用网络。也可临时指定 2.4 GHz 网络，重启后恢复默认。</p>
+<fieldset><h2>已保存的网络</h2><p>开机自动校时和更新天气，任务结束断开外网。优先连接上次成功的网络，其余按列表顺序尝试。</p>
+<div id="networks"></div><label>保存位置<select id="slot"></select></label>
 <label>无线网络名称<input id="ssid" maxlength="32" autocomplete="off"></label><label>网络密码<input type="password" id="password" maxlength="63" autocomplete="off"></label>
-<label>天气城市<select id="city"></select></label><button id="sync">网络校时并更新天气</button><p>使用北京时间，按 IP 定位或手动选城市，轮播七天天气。热点空闲两分钟自动关闭。</p></fieldset>
+<div class="row"><button id="remember">保存网络</button><button class="quiet" id="clearNetwork">清空输入</button></div>
+<p id="netInfo" role="status">仅支持 2.4 GHz。保存后重启仍有效；只填写不保存，则仅本次任务优先使用。</p></fieldset>
+<fieldset><h2>时间与天气</h2><label>天气城市<select id="city"></select></label><button id="sync">网络校时并更新天气</button><p>使用北京时间，按 IP 定位或手动选城市，轮播七天天气。热点空闲两分钟自动关闭。</p></fieldset>
 <article><h2>功能键</h2><p>单击录音，双击保存。三击开始或结束录像。长按约 2 秒后松手切换管理页。按满 10 秒关机，松手后再长按约 3 秒开机。</p></article></div>
 <dialog id="confirmJob"><h2 id="jobTitle"></h2><p id="jobText"></p><div class="row"><button class="quiet" id="cancel">取消</button><button id="submit">确认提交</button></div></dialog>
 <footer>RecordBox · 本地连接</footer>
@@ -32,6 +35,41 @@ async function api(path,data){
  if(!response.ok)throw Error('请求失败，请检查设备连接和设置');
  return response.json();
 }
+let networks=[];
+function renderNetworks(list){
+ networks=list;configured=list.some(item=>item.ssid);
+ const box=el('networks'),slots=el('slot');box.replaceChildren();slots.replaceChildren();
+ list.forEach((item,index)=>{
+  const slot=index+1, name=item.ssid||'空位';
+  slots.add(new Option(slot+' · '+name,slot));
+  if(!item.ssid)return;
+  const row=make('div','');row.className='row';
+  const edit=make('button',slot+' · '+name);edit.className='quiet';edit.style.overflowWrap='anywhere';
+  edit.onclick=()=>{slots.value=slot;el('ssid').value=item.ssid;el('password').value='';el('password').focus();el('netInfo').textContent='输入新密码，点击保存网络即可更新。'};
+  const forget=make('button','忘记');forget.className='danger';
+  forget.onclick=async()=>{
+   if(!confirm('从设备删除网络「'+name+'」？'))return;
+   await changeNetwork({slot,forget:true},'已忘记该网络');
+  };
+  row.append(edit,forget);box.append(row,make('p',[(item.preferred?'上次成功 · 优先连接':''),item.status].filter(Boolean).join(' / ')));
+ });
+ const free=list.findIndex(item=>!item.ssid);slots.selectedIndex=free<0?0:free;
+ if(!configured)box.append(make('p','尚未保存网络'));
+}
+function clearNetwork(){el('ssid').value='';el('password').value=''}
+el('clearNetwork').onclick=clearNetwork;
+async function changeNetwork(data,message){
+ try{renderNetworks(await api('networks',data));clearNetwork();el('netInfo').textContent=message}
+ catch{el('netInfo').textContent='操作失败，请检查连接和网络名称是否重复。'}
+}
+el('remember').onclick=async()=>{
+ const slot=Number(el('slot').value),ssid=el('ssid').value,password=el('password').value;
+ if(!slot||!ssid||new TextEncoder().encode(ssid).length>32||new TextEncoder().encode(password).length>63){el('netInfo').textContent='请填写网络名称（最多 32 字节），密码最多 63 字节。';return}
+ const old=networks[slot-1].ssid;
+ if(old&&!confirm('替换位置 '+slot+' 的网络「'+old+'」及密码？'))return;
+ if(!password&&!confirm('将保存为无密码网络，继续？'))return;
+ await changeNetwork({slot,ssid,password},'已保存。可点击下方校时按钮测试联网。');
+};
 function openJob(id){
  if(!configured&&!el('ssid').value){show(2);notify('请先填写可上网的无线网络');return}
  selected=id;
@@ -42,7 +80,7 @@ function openJob(id){
 el('cancel').onclick=()=>el('confirmJob').close();
 el('submit').onclick=async()=>{
  el('confirmJob').close();notify('正在提交…');
- try{await api('job',{id:selected,ssid:el('ssid').value,password:el('password').value,city:el('city').selectedIndex});configured=true;el('password').value='';el('ssid').value='';notify('请查看设备进度，结束后长按 2 秒重新开启热点。')}
+ try{await api('job',{id:selected,ssid:el('ssid').value,password:el('password').value,city:el('city').selectedIndex});clearNetwork();notify('请查看设备进度，结束后长按 2 秒重新开启热点。')}
  catch(error){notify(error.message)}
 };
 el('sync').onclick=()=>openJob(0);
@@ -135,6 +173,7 @@ function show(index){
 tabs.forEach((button,index)=>button.onclick=()=>show(index));
 async function refresh(){try{
  const data=await api('settings',{epoch:Math.floor(Date.now()/1000)});el('online').textContent=data.sd?'已连接 · 存储卡正常':'未插入存储卡';el('timeout').value=data.timeout;el('segment').value=data.segment;configured=!!data.wifi;el('city').selectedIndex=data.city;notify(data.message);
+ renderNetworks(await api('networks',{}));
  entries=(await api('list')).sort((left,right)=>right.id-left.id);show(current);
 }catch{el('online').textContent='连接已断开';notify('请连接 RecordBox 热点后刷新。')}}
 el('refresh').onclick=refresh;refresh();

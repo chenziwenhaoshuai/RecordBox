@@ -42,9 +42,13 @@ typedef struct {
     char ssid[sizeof(station.ssid)];
     char password[sizeof(station.key)];
 } profile_t;
-static profile_t profiles[2];
-static const char *keys[] = {"rb.wifi1", "rb.wifi2"};
-static int current_profile;
+#define PROFILE_COUNT 4
+static profile_t profiles[PROFILE_COUNT], temporary;
+static const char *keys[PROFILE_COUNT] = {"rb.wifi1", "rb.wifi2", "rb.wifi3", "rb.wifi4"};
+static const char *network_result[PROFILE_COUNT];
+static int current_profile, preferred = -1;
+static volatile bool boot_sync, connect_failed, dhcp_failed;
+static volatile unsigned wifi_error;
 
 static void load_profile(int index)
 {
@@ -104,7 +108,7 @@ bool portal_visible(void) { return visible; }
 
 void portal_toggle(void)
 {
-    if (!busy) visible = !visible;
+    if (!busy || boot_sync) visible = !visible;
 }
 
 static int8_t device_mac(uint8_t mac[6])
@@ -125,8 +129,21 @@ static int net_event(void *arg, event_module_t module, int event, void *data)
     if (event == EVENT_WIFI_AP_STARTED) active = true;
     if (event == EVENT_WIFI_AP_STOPPED) active = false;
     if (event == EVENT_WIFI_CONNECTED) connected = true;
+    if (event == EVENT_WIFI_STA_CONNECT_FAIL) {
+        const event_connect_fail_param_t *failure = data;
+        wifi_error = failure ? failure->erro_code : 1;
+        connect_failed = !failure || failure->max_retry_reach;
+    }
+    if (event == EVENT_WIFI_STA_DHCP_FAIL) dhcp_failed = true;
     if (event == EVENT_WIFI_GOT_IP) online = true;
-    if (event == EVENT_WIFI_DISCONNECT) online = connected = false;
+    if (event == EVENT_WIFI_DISCONNECT) {
+        const event_disconnect_param_t *failure = data;
+        if (failure && failure->max_retry_reach) {
+            wifi_error = failure->erro_code;
+            connect_failed = true;
+        }
+        online = connected = false;
+    }
     return 0;
 }
 
@@ -278,22 +295,93 @@ static bool settings(cJSON *data)
 static unsigned city;
 static const char *message = "";
 
-static bool queue_job(cJSON *data)
+static bool has_network(void)
+{
+    for (int slot = 0; slot < PROFILE_COUNT; slot++) {
+        if (profiles[slot].ssid[0]) return true;
+    }
+    return false;
+}
+
+static bool store_profile(int slot, profile_t *profile)
+{
+    if (slot < 0 || slot >= PROFILE_COUNT) return false;
+    if (lisa_kv_set_blob(keys[slot], (uint8_t *)profile, sizeof(*profile))) return false;
+    load_profile(slot);
+    return !memcmp(&profiles[slot], profile, sizeof(*profile));
+}
+
+static bool read_profile(cJSON *data, profile_t *profile)
 {
     cJSON *name = cJSON_GetObjectItem(data, "ssid");
     cJSON *password = cJSON_GetObjectItem(data, "password");
+    if (!cJSON_IsString(name) || !name->valuestring[0] || !cJSON_IsString(password) ||
+        strlen(name->valuestring) >= sizeof(profile->ssid) || strlen(password->valuestring) >= sizeof(profile->password)) return false;
+    strcpy(profile->ssid, name->valuestring);
+    strcpy(profile->password, password->valuestring);
+    return true;
+}
+
+static bool change_network(cJSON *data)
+{
+    cJSON *target = cJSON_GetObjectItem(data, "slot");
+    if (!target) return true;
+    if (!cJSON_IsNumber(target) || target->valuedouble != target->valueint || target->valueint < 1 ||
+        target->valueint > PROFILE_COUNT || busy || !visible) return false;
+    int slot = target->valueint - 1;
+    if (cJSON_IsTrue(cJSON_GetObjectItem(data, "forget"))) {
+        if (!profiles[slot].ssid[0] || lisa_kv_del(keys[slot])) return false;
+        memset(&profiles[slot], 0, sizeof(profile_t));
+        network_result[slot] = NULL;
+        if (preferred == slot) {
+            preferred = -1;
+            lisa_kv_del("rb.lastwifi");
+        }
+        return true;
+    }
+    profile_t profile = {0};
+    if (!read_profile(data, &profile)) return false;
+    for (int other = 0; other < PROFILE_COUNT; other++) {
+        if (other != slot && !strcmp(profile.ssid, profiles[other].ssid)) return false;
+    }
+    bool ok = store_profile(slot, &profile);
+    memset(&profile, 0, sizeof(profile));
+    if (ok) network_result[slot] = NULL;
+    return ok;
+}
+
+static void networks_reply(int client, cJSON *data)
+{
+    if (!change_network(data)) {
+        reply(client, 400, "{}");
+        return;
+    }
+    cJSON *list = cJSON_CreateArray();
+    for (int slot = 0; slot < PROFILE_COUNT; slot++) {
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddItemToArray(list, item);
+        cJSON_AddStringToObject(item, "ssid", profiles[slot].ssid);
+        cJSON_AddBoolToObject(item, "preferred", preferred == slot);
+        cJSON_AddStringToObject(item, "status", network_result[slot] ? network_result[slot] : "");
+    }
+    char *json = cJSON_PrintUnformatted(list);
+    reply(client, json ? 200 : 500, json ? json : "[]");
+    cJSON_free(json);
+    cJSON_Delete(list);
+}
+
+static bool queue_job(cJSON *data)
+{
+    cJSON *name = cJSON_GetObjectItem(data, "ssid");
     cJSON *location = cJSON_GetObjectItem(data, "city");
     cJSON *index = cJSON_GetObjectItem(data, "id");
     if (!cJSON_IsNumber(index) || index->valueint < 0 || index->valueint > 9999 ||
         !cJSON_IsNumber(location) || location->valueint < 0 || location->valueint > 12) return false;
-    if (cJSON_IsString(name) && name->valuestring[0]) {
-        if (!cJSON_IsString(password) || strlen(name->valuestring) >= sizeof(station.ssid) ||
-            strlen(password->valuestring) >= sizeof(station.key)) return false;
-        strcpy((char *)station.ssid, name->valuestring);
-        strcpy((char *)station.key, password->valuestring);
-    }
-    if (!station.ssid[0] && !profiles[0].ssid[0] && !profiles[1].ssid[0]) return false;
-    city = location->valueint;
+    if (busy || g_rb.state != RB_STATE_IDLE) return false;
+    memset(&temporary, 0, sizeof(temporary));
+    if (cJSON_IsString(name) && name->valuestring[0] && !read_profile(data, &temporary)) return false;
+    if (!temporary.ssid[0] && !has_network()) return false;
+    if (city != location->valueint && !lisa_kv_set_int("rb.city", location->valueint)) city = location->valueint;
     portal_stage("准备联网");
     busy = true;
     pending = index->valueint + 1;
@@ -329,46 +417,82 @@ static bool process_job(void)
     return true;
 }
 
-static bool try_network(int index)
+static bool interrupted(void)
+{
+    return boot_sync && (visible || g_rb.state != RB_STATE_IDLE || g_rb.shutdown);
+}
+
+static const char *connection_error(void)
+{
+    if (wifi_error == WIFI_ERROR_STA_CONNECT_NO_TARGET_AP) return "未找到热点";
+    if (wifi_error == WIFI_ERROR_STA_AUTH_FAIL || wifi_error == WIFI_ERROR_WPA3_PWD_OR_AUTH_FAIL) return "网络认证失败";
+    if (wifi_error == WIFI_ERROR_STA_ASSOC_FAIL) return "热点拒绝连接";
+    return wifi_error ? "无线连接失败" : "连接超时";
+}
+
+static bool try_network(int index, const profile_t *profile)
 {
     current_profile = index + 1;
-    portal_stage(index == 1 ? "连接备用网络" : "连接网络");
+    portal_stage(index <= 0 ? "连接网络" : "连接备用网络");
     bool handled = false;
-    message = "连接失败，请检查网络";
+    message = "无线启动失败";
+    memset(&station, 0, sizeof(station));
+    strcpy((char *)station.ssid, profile->ssid);
+    strcpy((char *)station.key, profile->password);
     station.sec = WIFI_SEC_AUTO;
     station.dhcp_mode = DHCP_CLIENT;
+    station.failure_retry_cnt = 3;
     connected = online = false;
-    if (wifi_sta_mode_enable()) return false;
+    if (wifi_sta_mode_enable()) {
+        memset(&station, 0, sizeof(station));
+        return false;
+    }
     net_if_t *iface = net_if_get(WIFI_VIF_STA_IDX);
+    wifi_error = 0;
+    connect_failed = dhcp_failed = false;
     if (iface && !wifi_sta_connect(&station)) {
-        for (int retry=0; retry<180 && !connected; retry++) WAIT(100);
-        if (connected) {
+        for (int retry=0; retry<240 && !connected && !connect_failed && !interrupted(); retry++) WAIT(100);
+        message = connection_error();
+        if (connected && !interrupted()) {
+            portal_stage("获取网络地址");
             net_if_up(iface);
-            ls_dhcpc_start(WIFI_VIF_STA_IDX);
-            for (int retry=0; retry<120 && !online; retry++) WAIT(100);
-            if (online) handled = process_job();
+            if (ls_dhcpc_start(WIFI_VIF_STA_IDX)) dhcp_failed = true;
+            for (int retry=0; retry<150 && connected && !online && !dhcp_failed && !interrupted(); retry++) WAIT(100);
+            message = !connected ? "无线连接中断" : dhcp_failed ? "获取地址失败" : "获取地址超时";
+            if (connected && online && !interrupted()) handled = process_job();
             ls_dhcpc_stop(WIFI_VIF_STA_IDX);
         }
         wifi_sta_disconnect();
+        for (int retry=0; retry<15 && connected; retry++) WAIT(100);
         net_if_down(iface);
     }
     wifi_sta_mode_disable();
     WAIT(500);
+    memset(&station, 0, sizeof(station));
     return handled;
 }
 
 static void run_job(void)
 {
-    if (station.ssid[0] && try_network(-1)) return;
-    wifi_connect_cfg_t manual = station;
-    for (int index = 0; index < 2; index++) {
-        if (!profiles[index].ssid[0] || !strcmp(profiles[index].ssid, (char *)manual.ssid)) continue;
-        memset(&station, 0, sizeof(station));
-        strcpy((char *)station.ssid, profiles[index].ssid);
-        strcpy((char *)station.key, profiles[index].password);
-        if (try_network(index)) break;
+    int order[PROFILE_COUNT];
+    int count = 0;
+    if (preferred >= 0) order[count++] = preferred;
+    for (int index = 0; index < PROFILE_COUNT; index++) {
+        if (index != preferred && profiles[index].ssid[0]) order[count++] = index;
     }
-    station = manual;
+    bool handled = temporary.ssid[0] && try_network(-1, &temporary);
+    for (int index = 0; !handled && index < count && !interrupted(); index++) {
+        int slot = order[index];
+        const profile_t *profile = &profiles[slot];
+        if (!profile->ssid[0] || (!strcmp(profile->ssid, temporary.ssid) && !strcmp(profile->password, temporary.password))) continue;
+        handled = try_network(slot, profile);
+        network_result[slot] = handled ? "联网成功" : message;
+        if (handled) {
+            if (preferred != slot && !lisa_kv_set_int("rb.lastwifi", slot)) preferred = slot;
+            break;
+        }
+    }
+    memset(&temporary, 0, sizeof(temporary));
 }
 
 static void answer_dns(int socket)
@@ -455,11 +579,16 @@ static void handle(int client)
     else if (sscanf(request, "GET /result/%u", &number) == 1) download(client, number, RESULT, false);
     else if (!strncmp(request, "POST /", 6) && !strncmp(field_value("Origin", body), "http://192.168.4.1\r\n", 20) && length) {
         cJSON *data = cJSON_Parse(body);
+        if (data && !strncmp(request, "POST /networks ", 15)) {
+            networks_reply(client, data);
+            cJSON_Delete(data);
+            return;
+        }
         bool ok = data && !strncmp(request, "POST /settings ", 15) && settings(data);
         if (data && !strncmp(request, "POST /job ", 10)) ok = queue_job(data);
         if (data && !strncmp(request, "POST /delete ", 13)) ok = delete_media(data);
         char answer[256];
-        snprintf(answer, sizeof(answer), "{\"timeout\":%u,\"segment\":%u,\"sd\":%d,\"city\":%u,\"message\":\"%s\",\"wifi\":%d}", (unsigned)g_rb.timeout_sec, (unsigned)g_rb.segment_min, g_rb.sd_ok, city, message, station.ssid[0] || profiles[0].ssid[0] || profiles[1].ssid[0]);
+        snprintf(answer, sizeof(answer), "{\"timeout\":%u,\"segment\":%u,\"sd\":%d,\"city\":%u,\"message\":\"%s\",\"wifi\":%d}", (unsigned)g_rb.timeout_sec, (unsigned)g_rb.segment_min, g_rb.sd_ok, city, message, has_network());
         reply(client, ok ? 200 : 400, answer);
         cJSON_Delete(data);
     } else reply(client, 404, "{}");
@@ -515,7 +644,9 @@ static void server(void)
 
 static void network_task(void *arg)
 {
-    while (!visible) WAIT(100);
+    bool auto_sync = has_network();
+    if (auto_sync) WAIT(1500);
+    while (!auto_sync && !visible) WAIT(100);
     int disabled = 0;
     while (lisa_kv_get_int("user.disable_app_update", &disabled) || disabled != 1) {
         status = "等待本机配置";
@@ -528,7 +659,21 @@ static void network_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    while (!ready) WAIT(50);
+    for (int retry = 0; !ready && retry < 200; retry++) WAIT(50);
+    if (!ready) {
+        status = "无线启动超时";
+        vTaskDelete(NULL);
+        return;
+    }
+    if (auto_sync && !visible && g_rb.state == RB_STATE_IDLE) {
+        boot_sync = true;
+        portal_stage("开机同步");
+        busy = true;
+        run_job();
+        if (interrupted()) message = "已停止开机同步";
+        busy = false;
+        boot_sync = false;
+    }
     unsigned char random[12];
     size_t got = 0;
     if (mbedtls_hardware_poll(NULL, random, sizeof(random), &got) || got != sizeof(random)) {
@@ -561,7 +706,7 @@ static void network_task(void *arg)
         }
         if (pending) {
             run_job();
-            portal_stage("任务完成");
+            portal_stage("任务结束");
             pending = 0;
             busy = false;
             visible = false;
@@ -633,20 +778,18 @@ static int kv_command(int argc, char **argv)
         return 0;
     }
     if (argc == 5 && !strcmp(argv[1], "network") && !visible && !busy) {
-        int slot = !strcmp(argv[2], "1") ? 0 : !strcmp(argv[2], "2") ? 1 : -1;
-        if (slot < 0 || strlen(argv[3]) >= sizeof(station.ssid) || strlen(argv[4]) >= sizeof(station.key)) return -1;
+        int slot = strlen(argv[2]) == 1 ? argv[2][0] - '1' : -1;
+        if (slot < 0 || slot >= PROFILE_COUNT || strlen(argv[3]) >= sizeof(station.ssid) || strlen(argv[4]) >= sizeof(station.key)) return -1;
         profile_t profile = {0};
         strcpy(profile.ssid, argv[3]);
         strcpy(profile.password, argv[4]);
         memset(argv[4], 0, strlen(argv[4]));
-        int result = lisa_kv_set_blob(keys[slot], (uint8_t *)&profile, sizeof(profile));
-        load_profile(slot);
-        if (memcmp(&profiles[slot], &profile, sizeof(profile))) result = -1;
+        int result = store_profile(slot, &profile) ? 0 : -1;
         memset(&profile, 0, sizeof(profile));
         shellPrint(shellGetCurrent(), result ? "failed\r\n" : "verified\r\n");
         return result;
     }
-    if (argc == 3 && !strcmp(argv[1], "job") && !visible && !busy && g_rb.state == RB_STATE_IDLE) {
+    if (argc == 3 && !strcmp(argv[1], "job") && !visible && !busy && g_rb.state == RB_STATE_IDLE && has_network()) {
         unsigned number;
         if (sscanf(argv[2], "%u", &number) != 1 || number > 9999) return -1;
         portal_stage("准备联网");
@@ -684,8 +827,10 @@ SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0) | SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN),
 void portal_init(void)
 {
     lisa_kv_init();
-    load_profile(0);
-    load_profile(1);
+    for (int slot = 0; slot < PROFILE_COUNT; slot++) load_profile(slot);
+    int saved;
+    if (!lisa_kv_get_int("rb.lastwifi", &saved) && saved >= 0 && saved < PROFILE_COUNT && profiles[saved].ssid[0]) preferred = saved;
+    if (!lisa_kv_get_int("rb.city", &saved) && saved >= 0 && saved <= 12) city = saved;
     struct lsfs_file_t file;
     lsfs_file_t_init(&file);
     if (g_rb.sd_ok && !lsfs_open(&file, SETTINGS, LSFS_O_READ)) {
