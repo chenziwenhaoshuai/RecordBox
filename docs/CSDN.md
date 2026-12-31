@@ -127,7 +127,7 @@ REC_0010_20261231235500-20270101000500.WAV
 
 ### 项目与参考资料
 
-- [RecordBox 项目仓库](https://github.com/chenziwenhaoshuai/RecordBox)（目前为私有仓库，访问需授权）
+- [RecordBox 项目仓库](https://github.com/chenziwenhaoshuai/RecordBox)
 - [聆思开发文档](https://docs2.listenai.com/x/wgjKAyNwz) · [另一份板卡资料](https://docs2.listenai.com/x/1KVekpl1e)
 - [百炼 Qwen-Audio 文件转写 HTTP API](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-filetrans-http-api)
 - [WouoUI 界面设计参考](https://github.com/RQNG/WouoUI)
